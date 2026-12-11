@@ -16,6 +16,7 @@ from app.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
 BINANCE_REST = "https://api.binance.com/api/v3/klines"
+BINANCE_FUTURES_REST = "https://fapi.binance.com/fapi/v1/klines"
 
 
 async def get_ohlcv(symbol: str, limit: int = 200) -> List[dict]:
@@ -72,23 +73,34 @@ async def get_ohlcv_multi(
     symbol: str,
     intervals: list[str],
     limits: list[int],
+    market: str = "spot",
 ) -> list[list[dict]]:
     """Fetch OHLCV for multiple timeframes for the same symbol.
 
-    Uses Redis key  ohlcv:{symbol}:{interval}  for each timeframe.
+    Uses Redis key  ohlcv:{symbol}:{interval}  (or ohlcv:futures:{symbol}:{interval}).
     Falls back to Binance REST when cache is cold.
     """
     results = []
     for interval, limit in zip(intervals, limits):
-        candles = await _get_ohlcv_tf(symbol, interval, limit)
+        candles = await _get_ohlcv_tf(symbol, interval, limit, market=market)
         results.append(candles)
     return results
 
 
-async def _get_ohlcv_tf(symbol: str, interval: str, limit: int = 200) -> list[dict]:
+async def _get_ohlcv_tf(
+    symbol: str,
+    interval: str,
+    limit: int = 200,
+    market: str = "spot",
+) -> list[dict]:
     """Like get_ohlcv() but keyed by interval, fetched from REST directly."""
-    # Check dedicated key first (Binance WS only populates the default interval)
-    list_key = f"ohlcv:{symbol}:{interval}"
+    is_futures = market == "futures"
+    list_key = (
+        f"ohlcv:futures:{symbol}:{interval}"
+        if is_futures
+        else f"ohlcv:{symbol}:{interval}"
+    )
+    rest_url = BINANCE_FUTURES_REST if is_futures else BINANCE_REST
     redis    = await get_redis()
     raw_list = await redis.lrange(list_key, -limit, -1)
 
@@ -96,10 +108,10 @@ async def _get_ohlcv_tf(symbol: str, interval: str, limit: int = 200) -> list[di
         return [json.loads(c) for c in raw_list]
 
     # Fetch from REST and cache
-    logger.info("%s [%s]: cache cold — fetching from REST", symbol, interval)
+    logger.info("%s [%s/%s]: cache cold — fetching from REST", symbol, market, interval)
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.get(
-            BINANCE_REST,
+            rest_url,
             params={"symbol": symbol, "interval": interval, "limit": limit},
         )
         resp.raise_for_status()

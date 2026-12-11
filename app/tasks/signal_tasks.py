@@ -75,6 +75,16 @@ celery_app.conf.update(
             "task":     "app.tasks.signal_tasks.refresh_all_swing",
             "schedule": 180.0,
         },
+        # Touch Profile Bell S/R + HTF EMA + Daily levels across 7 TFs every 5 min.
+        "refresh-all-touch-profile-every-5-minutes": {
+            "task":     "app.tasks.signal_tasks.refresh_all_touch_profile",
+            "schedule": 300.0,
+        },
+        # US Stocks (TradFi Perps) Touch Profile Bell S/R across 7 TFs every 5 min.
+        "refresh-all-stocks-touch-profile-every-5-minutes": {
+            "task":     "app.tasks.signal_tasks.refresh_all_stocks_touch_profile",
+            "schedule": 300.0,
+        },
     },
 )
 
@@ -410,3 +420,93 @@ def refresh_consolidation_signals(self):
     except Exception as exc:
         logger.error("refresh_consolidation_signals failed: %s", exc)
         raise self.retry(exc=exc, countdown=15)
+
+
+@celery_app.task(
+    name="app.tasks.signal_tasks.refresh_all_touch_profile",
+    bind=True,
+    max_retries=3,
+)
+def refresh_all_touch_profile(self):
+    """Recompute Touch Profile Bell S/R across 15m/1h/2h/4h/8h/1d/1w for all symbols."""
+    from app.redis_client import get_redis
+    from app.services.touch_profile_strategy import (
+        SUPPORTED_INTERVALS,
+        run_touch_profile_for_symbol,
+    )
+    from app.utils.symbols import SYMBOLS
+    import json
+
+    async def _compute_all():
+        redis = await get_redis()
+        sem = asyncio.Semaphore(5)
+
+        async def _one(symbol: str):
+            async with sem:
+                try:
+                    by_iv = await run_touch_profile_for_symbol(symbol, SUPPORTED_INTERVALS)
+                    if by_iv:
+                        pipe = redis.pipeline()
+                        for iv, doc in by_iv.items():
+                            pipe.set(
+                                f"touch_profile:{symbol}:{iv}",
+                                json.dumps(doc),
+                                ex=900,
+                            )
+                        await pipe.execute()
+                except Exception as exc:
+                    logger.error("Error computing touch_profile for %s: %s", symbol, exc)
+
+        await asyncio.gather(*(_one(sym) for sym in SYMBOLS))
+
+    try:
+        _run(_compute_all())
+    except Exception as exc:
+        logger.error("refresh_all_touch_profile failed: %s", exc)
+        raise self.retry(exc=exc, countdown=20)
+
+
+@celery_app.task(
+    name="app.tasks.signal_tasks.refresh_all_stocks_touch_profile",
+    bind=True,
+    max_retries=3,
+)
+def refresh_all_stocks_touch_profile(self):
+    """Recompute Touch Profile Bell S/R for US Stocks (Futures TradFi) across 7 TFs."""
+    from app.redis_client import get_redis
+    from app.services.touch_profile_strategy import (
+        SUPPORTED_INTERVALS,
+        run_touch_profile_for_symbol,
+    )
+    from app.utils.stock_symbols import STOCK_SYMBOLS
+    import json
+
+    async def _compute_all():
+        redis = await get_redis()
+        sem = asyncio.Semaphore(5)
+
+        async def _one(symbol: str):
+            async with sem:
+                try:
+                    by_iv = await run_touch_profile_for_symbol(
+                        symbol, SUPPORTED_INTERVALS, market="stocks"
+                    )
+                    if by_iv:
+                        pipe = redis.pipeline()
+                        for iv, doc in by_iv.items():
+                            pipe.set(
+                                f"touch_profile:stocks:{symbol}:{iv}",
+                                json.dumps(doc),
+                                ex=900,
+                            )
+                        await pipe.execute()
+                except Exception as exc:
+                    logger.error("Error computing stocks touch_profile for %s: %s", symbol, exc)
+
+        await asyncio.gather(*(_one(sym) for sym in STOCK_SYMBOLS))
+
+    try:
+        _run(_compute_all())
+    except Exception as exc:
+        logger.error("refresh_all_stocks_touch_profile failed: %s", exc)
+        raise self.retry(exc=exc, countdown=20)

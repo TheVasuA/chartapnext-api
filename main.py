@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import create_tables
-from app.routers import coins, ws, smc, rsi, breakout, signals, scalping, patterns, mtf, swing, consolidation
+from app.routers import coins, ws, smc, rsi, breakout, signals, scalping, patterns, mtf, swing, consolidation, touch_profile
 from app.services.binance_ws import BinanceWSManager
 from app.services.rate_limit import RateLimitMiddleware
 
@@ -56,7 +56,7 @@ app.add_middleware(RateLimitMiddleware)
 _CACHEABLE_PREFIXES = (
     "/signals", "/smc", "/rsi", "/breakout",
     "/scalping", "/patterns", "/mtf", "/swing",
-    "/consolidation",
+    "/consolidation", "/touch-profile",
 )
 
 
@@ -90,6 +90,7 @@ app.include_router(patterns.router,  prefix="/patterns",  tags=["patterns"])
 app.include_router(mtf.router,       prefix="/mtf",       tags=["mtf"])
 app.include_router(swing.router,     prefix="/swing",     tags=["swing"])
 app.include_router(consolidation.router, prefix="/consolidation", tags=["consolidation"])
+app.include_router(touch_profile.router, prefix="/touch-profile", tags=["touch-profile"])
 
 
 @app.get("/health", tags=["health"])
