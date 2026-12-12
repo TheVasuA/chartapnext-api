@@ -85,6 +85,11 @@ celery_app.conf.update(
             "task":     "app.tasks.signal_tasks.refresh_all_stocks_touch_profile",
             "schedule": 300.0,
         },
+        # Waterfall Trend Scanner (Crypto + US Stocks across 15m/1h/2h/4h) every 5 min + Telegram.
+        "refresh-waterfall-trend-every-5-minutes": {
+            "task":     "app.tasks.signal_tasks.refresh_waterfall_trend_signals",
+            "schedule": 300.0,
+        },
     },
 )
 
@@ -509,4 +514,113 @@ def refresh_all_stocks_touch_profile(self):
         _run(_compute_all())
     except Exception as exc:
         logger.error("refresh_all_stocks_touch_profile failed: %s", exc)
+        raise self.retry(exc=exc, countdown=20)
+
+
+@celery_app.task(
+    name="app.tasks.signal_tasks.refresh_waterfall_trend_signals",
+    bind=True,
+    max_retries=3,
+)
+def refresh_waterfall_trend_signals(self):
+    """Scan Crypto + US Stocks across 15m/1h/2h/4h for all 4 waterfall signals,
+    cache results in Redis, and broadcast new alerts to Telegram."""
+    import os
+    import time
+    from app.redis_client import get_redis
+    from app.services.telegram_service import broadcast_waterfall_alerts
+    from app.services.waterfall_strategy import (
+        SUPPORTED_INTERVALS,
+        run_waterfall_for_symbol,
+    )
+    from app.utils.stock_symbols import STOCK_SYMBOLS
+    from app.utils.symbols import SYMBOLS
+
+    async def _scan_market(symbols: list[str], market: str) -> list[dict]:
+        sem = asyncio.Semaphore(8)
+        results: list[dict] = []
+
+        async def _one(sym: str):
+            async with sem:
+                try:
+                    sigs = await run_waterfall_for_symbol(
+                        sym,
+                        intervals=SUPPORTED_INTERVALS,
+                        market=market,
+                        max_bars_ago=10,
+                    )
+                    if sigs:
+                        results.extend(sigs)
+                except Exception as exc:
+                    logger.error("Waterfall scan error (%s/%s): %s", market, sym, exc)
+
+        await asyncio.gather(*(_one(s) for s in symbols))
+        results.sort(key=lambda s: (s["barsAgo"], -abs(s["value"])))
+        return results
+
+    async def _scan_and_notify():
+        redis = await get_redis()
+        crypto_sigs, stock_sigs = await asyncio.gather(
+            _scan_market(SYMBOLS, "crypto"),
+            _scan_market(STOCK_SYMBOLS, "stocks"),
+        )
+        all_sigs = sorted(crypto_sigs + stock_sigs, key=lambda s: (s["barsAgo"], -abs(s["value"])))
+        now_ms = int(time.time() * 1000)
+
+        pipe = redis.pipeline()
+        pipe.set(
+            "waterfall:signals:crypto",
+            json.dumps({"signals": crypto_sigs, "scannedCount": len(SYMBOLS), "timestamp": now_ms}),
+            ex=600,
+        )
+        pipe.set(
+            "waterfall:signals:stocks",
+            json.dumps({"signals": stock_sigs, "scannedCount": len(STOCK_SYMBOLS), "timestamp": now_ms}),
+            ex=600,
+        )
+        pipe.set(
+            "waterfall:signals:all",
+            json.dumps({
+                "signals": all_sigs,
+                "scannedCount": len(SYMBOLS) + len(STOCK_SYMBOLS),
+                "timestamp": now_ms,
+            }),
+            ex=600,
+        )
+        await pipe.execute()
+
+        # Deduplicate & send Telegram alerts for newly formed / just-closed signals (barsAgo <= 1)
+        new_alerts: list[dict] = []
+        for sig in all_sigs:
+            if sig["barsAgo"] > 1:
+                continue
+            dedup_key = (
+                f"waterfall:alerted:{sig['market']}:{sig['symbol']}:"
+                f"{sig['timeframe']}:{sig['signalType']}:{sig['candleTime']}"
+            )
+            is_new = await redis.set(dedup_key, "1", ex=86400, nx=True)
+            if is_new:
+                new_alerts.append(sig)
+
+        if new_alerts:
+            subs = await redis.hkeys("consolidation:telegram_subscribers")
+            env_raw = os.getenv("TELEGRAM_CHAT_IDS") or os.getenv("TELEGRAM_CHAT_ID", "")
+            env_ids = [c.strip() for c in env_raw.split(",") if c.strip()]
+            chat_ids = list(dict.fromkeys([*env_ids, *subs]))
+            if chat_ids:
+                sent = await broadcast_waterfall_alerts(new_alerts, chat_ids)
+                logger.info(
+                    "waterfall: %d new alerts -> Telegram (%d chats, %d sent)",
+                    len(new_alerts), len(chat_ids), sent,
+                )
+
+        logger.info(
+            "refresh_waterfall_trend_signals: crypto=%d, stocks=%d, new_alerts=%d",
+            len(crypto_sigs), len(stock_sigs), len(new_alerts),
+        )
+
+    try:
+        _run(_scan_and_notify())
+    except Exception as exc:
+        logger.error("refresh_waterfall_trend_signals failed: %s", exc)
         raise self.retry(exc=exc, countdown=20)

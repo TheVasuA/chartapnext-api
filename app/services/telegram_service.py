@@ -148,3 +148,80 @@ async def broadcast_signals_batch(signals: list[dict], chat_ids: Optional[list[s
         if ok:
             success += 1
     return success
+
+
+_WF_EMOJI = {
+    "blue_dot": "🔵",
+    "strong_green": "🟢",
+    "purple_dot": "🟣",
+    "strong_red": "🔴",
+}
+
+
+def _resolve_chat_ids(chat_ids: Optional[list[str]] = None) -> list[str]:
+    if chat_ids:
+        return [c.strip() for c in chat_ids if c and c.strip()]
+    raw = os.getenv("TELEGRAM_CHAT_IDS") or os.getenv("TELEGRAM_CHAT_ID", "")
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def _format_waterfall_message(sig: dict) -> str:
+    sig_type = sig.get("signalType", "")
+    emoji = _WF_EMOJI.get(sig_type, "📊")
+    label = sig.get("label", sig_type)
+    market_label = "US Stock" if sig.get("market") == "stocks" else "Crypto"
+    symbol = sig.get("symbol", "???")
+    tf = sig.get("timeframe", "?")
+    price = sig.get("price", 0)
+    val = sig.get("value", 0)
+    bars_ago = sig.get("barsAgo", 0)
+    candle_state = "Current" if bars_ago == 0 else "Last Closed"
+
+    return (
+        f"{emoji} *{label}*\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Market:* {market_label} | 🪙 *Symbol:* `{symbol}`\n"
+        f"⏱ *Timeframe:* {tf} | 💰 *LTP:* `{price}`\n"
+        f"📊 *Bar Value:* `{val:+.3f}` | 🕯 *Candle:* {candle_state}\n"
+        f"🔗 [Open Trend Chart](https://chartap.com/charts/trend/{symbol})"
+    )
+
+
+async def broadcast_waterfall_alerts(
+    signals: list[dict],
+    chat_ids: Optional[list[str]] = None,
+) -> int:
+    """Broadcast new waterfall trend signals to Telegram."""
+    if not signals:
+        return 0
+
+    targets = _resolve_chat_ids(chat_ids)
+    if not targets:
+        return 0
+
+    if len(signals) <= 8:
+        total = 0
+        for sig in signals:
+            msg = _format_waterfall_message(sig)
+            for cid in targets:
+                if await send_telegram_message(cid, msg):
+                    total += 1
+        return total
+
+    lines = [f"🌊 *Waterfall Trend Scanner* — *{len(signals)}* new signals\n"]
+    for s in signals[:20]:
+        emoji = _WF_EMOJI.get(s.get("signalType", ""), "📊")
+        mkt = "Stock" if s.get("market") == "stocks" else "Crypto"
+        lines.append(
+            f"{emoji} `{s['symbol']}` ({mkt} · {s['timeframe']}) "
+            f"| LTP `{s.get('price')}` | Val `{s.get('value', 0):+.3f}`"
+        )
+    if len(signals) > 20:
+        lines.append(f"\n_…and {len(signals) - 20} more_")
+
+    msg = "\n".join(lines)
+    total = 0
+    for cid in targets:
+        if await send_telegram_message(cid, msg):
+            total += 1
+    return total
