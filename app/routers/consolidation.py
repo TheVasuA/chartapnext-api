@@ -20,14 +20,21 @@ from pydantic import BaseModel
 
 from app.redis_client import get_redis
 from app.services.auth import get_principal_optional, PLAN_RANK
-from app.services.scalping_strategy import run_scalping_scan
+from app.services.scalping_strategy import (
+    run_scalping_scan,
+    run_multi_market_breakout_scan,
+)
+from app.utils.stock_symbols import COMMODITY_SYMBOLS, STOCK_SYMBOLS
+from app.utils.symbols import SYMBOLS
 from app.services.telegram_service import send_telegram_message
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 CACHE_KEY = "consolidation:signals"
+REPORT_CACHE_KEY = "breakout:report:all"
 CACHE_TTL = 300
+REPORT_CACHE_TTL = 600
 TELEGRAM_SUBS_KEY = "consolidation:telegram_subscribers"
 
 
@@ -79,6 +86,39 @@ async def get_consolidation_signals(principal=Depends(get_principal_optional)):
         "source": "on-demand",
     }
     await redis.set(CACHE_KEY, json.dumps(payload), ex=CACHE_TTL)
+    return payload
+
+
+@router.get("/report")
+async def get_consolidation_report():
+    """Return multi-market consolidation breakout signals (Crypto, US Stocks, Commodities)
+    cached by the 6-minute Celery Beat task, or scan on demand if cache is cold."""
+    redis = await get_redis()
+    raw = await redis.get(REPORT_CACHE_KEY)
+
+    if raw:
+        data = json.loads(raw)
+        data["source"] = "cache"
+        return data
+
+    logger.info("breakout:report:all cache cold — running on-demand multi-market scan")
+    try:
+        signals = await run_multi_market_breakout_scan(
+            crypto_symbols=SYMBOLS,
+            stock_symbols=STOCK_SYMBOLS,
+            commodity_symbols=COMMODITY_SYMBOLS,
+        )
+    except Exception as exc:
+        logger.error("on-demand multi-market breakout scan failed: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    payload = {
+        "signals": signals,
+        "scannedCount": len(SYMBOLS) + len(STOCK_SYMBOLS) + len(COMMODITY_SYMBOLS),
+        "timestamp": int(time.time() * 1000),
+        "source": "on-demand",
+    }
+    await redis.set(REPORT_CACHE_KEY, json.dumps(payload), ex=REPORT_CACHE_TTL)
     return payload
 
 
