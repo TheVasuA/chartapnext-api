@@ -151,11 +151,27 @@ async def broadcast_signals_batch(signals: list[dict], chat_ids: Optional[list[s
 
 
 _WF_EMOJI = {
-    "blue_dot": "🔵",
     "strong_green": "🟢",
-    "purple_dot": "🟣",
+    "blue_dot": "🔵",
     "strong_red": "🔴",
+    "purple_dot": "🟣",
 }
+
+_WF_SIGNAL_ORDER = {
+    "strong_green": 0,
+    "blue_dot": 1,
+    "strong_red": 2,
+    "purple_dot": 3,
+}
+
+_WF_SHORT_LABEL = {
+    "strong_green": "Strong Buy Zone",
+    "blue_dot": "Buy Zone",
+    "strong_red": "Strong Sell Zone",
+    "purple_dot": "Sell Zone",
+}
+
+_WF_TF_ORDER = {"15m": 0, "1h": 1, "2h": 2, "4h": 3}
 
 
 def _resolve_chat_ids(chat_ids: Optional[list[str]] = None) -> list[str]:
@@ -165,33 +181,78 @@ def _resolve_chat_ids(chat_ids: Optional[list[str]] = None) -> list[str]:
     return [c.strip() for c in raw.split(",") if c.strip()]
 
 
-def _format_waterfall_message(sig: dict) -> str:
-    sig_type = sig.get("signalType", "")
-    emoji = _WF_EMOJI.get(sig_type, "📊")
-    label = sig.get("label", sig_type)
-    market_label = "US Stock" if sig.get("market") == "stocks" else "Crypto"
-    symbol = sig.get("symbol", "???")
-    tf = sig.get("timeframe", "?")
-    price = sig.get("price", 0)
-    val = sig.get("value", 0)
-    bars_ago = sig.get("barsAgo", 0)
-    candle_state = "Current" if bars_ago == 0 else "Last Closed"
-
-    return (
-        f"{emoji} *{label}*\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏦 *Market:* {market_label} | 🪙 *Symbol:* `{symbol}`\n"
-        f"⏱ *Timeframe:* {tf} | 💰 *LTP:* `{price}`\n"
-        f"📊 *Bar Value:* `{val:+.3f}` | 🕯 *Candle:* {candle_state}\n"
-        f"🔗 [Open Trend Chart](https://chartap.com/charts/trend/{symbol})"
+def _format_waterfall_grouped_messages(signals: list[dict], max_chars: int = 3800) -> list[str]:
+    """Group waterfall signals by Market (Crypto / US Stocks) -> Timeframe -> Green/Red order."""
+    ordered = sorted(
+        signals,
+        key=lambda s: (
+            0 if s.get("market") != "stocks" else 1,
+            _WF_TF_ORDER.get(s.get("timeframe", ""), 99),
+            _WF_SIGNAL_ORDER.get(s.get("signalType", ""), 99),
+            s.get("barsAgo", 0),
+            -abs(float(s.get("value", 0) or 0)),
+        ),
     )
+
+    lines: list[str] = [f"📊 <b>Trend Signals &amp; Pullback ({len(ordered)})</b>"]
+
+    for market_key, market_title in (("crypto", "🪙 CRYPTO"), ("stocks", "🇺🇸 US STOCKS")):
+        mkt_sigs = [s for s in ordered if (s.get("market") or "crypto") == market_key]
+        if not mkt_sigs:
+            continue
+
+        lines.append(f"\n<b>{market_title} ({len(mkt_sigs)})</b>")
+
+        # Group by timeframe in order
+        tfs = sorted(
+            {s.get("timeframe", "?") for s in mkt_sigs},
+            key=lambda t: _WF_TF_ORDER.get(t, 99),
+        )
+        for tf in tfs:
+            tf_sigs = [s for s in mkt_sigs if s.get("timeframe") == tf]
+            lines.append(f"⏱ <b>{tf} Timeframe</b>")
+
+            # Group by signal type in Green -> Red order
+            sig_types = sorted(
+                {s.get("signalType", "") for s in tf_sigs},
+                key=lambda st: _WF_SIGNAL_ORDER.get(st, 99),
+            )
+            for st in sig_types:
+                st_sigs = [s for s in tf_sigs if s.get("signalType") == st]
+                emoji = _WF_EMOJI.get(st, "📊")
+                label = _WF_SHORT_LABEL.get(st, st)
+                lines.append(f"  {emoji} <b>{label}</b>")
+                for s in st_sigs:
+                    sym = s.get("symbol", "???")
+                    price = s.get("price", 0)
+                    url = f"https://chartap.com/charts/trend/{sym}"
+                    lines.append(
+                        f"    • <code>{sym}</code> — Price: <code>{price}</code> | <a href=\"{url}\">View Chart</a>"
+                    )
+
+    # Chunk safely below Telegram's 4096 char limit
+    messages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in lines:
+        add_len = len(line) + 1
+        if current and current_len + add_len > max_chars:
+            messages.append("\n".join(current))
+            current = [line]
+            current_len = add_len
+        else:
+            current.append(line)
+            current_len += add_len
+    if current:
+        messages.append("\n".join(current))
+    return messages
 
 
 async def broadcast_waterfall_alerts(
     signals: list[dict],
     chat_ids: Optional[list[str]] = None,
 ) -> int:
-    """Broadcast new waterfall trend signals to Telegram."""
+    """Broadcast new waterfall trend signals neatly grouped by Market, Timeframe, and Green/Red."""
     if not signals:
         return 0
 
@@ -199,29 +260,10 @@ async def broadcast_waterfall_alerts(
     if not targets:
         return 0
 
-    if len(signals) <= 8:
-        total = 0
-        for sig in signals:
-            msg = _format_waterfall_message(sig)
-            for cid in targets:
-                if await send_telegram_message(cid, msg):
-                    total += 1
-        return total
-
-    lines = [f"🌊 *Waterfall Trend Scanner* — *{len(signals)}* new signals\n"]
-    for s in signals[:20]:
-        emoji = _WF_EMOJI.get(s.get("signalType", ""), "📊")
-        mkt = "Stock" if s.get("market") == "stocks" else "Crypto"
-        lines.append(
-            f"{emoji} `{s['symbol']}` ({mkt} · {s['timeframe']}) "
-            f"| LTP `{s.get('price')}` | Val `{s.get('value', 0):+.3f}`"
-        )
-    if len(signals) > 20:
-        lines.append(f"\n_…and {len(signals) - 20} more_")
-
-    msg = "\n".join(lines)
+    messages = _format_waterfall_grouped_messages(signals)
     total = 0
-    for cid in targets:
-        if await send_telegram_message(cid, msg):
-            total += 1
+    for msg in messages:
+        for cid in targets:
+            if await send_telegram_message(cid, msg, parse_mode="HTML"):
+                total += 1
     return total

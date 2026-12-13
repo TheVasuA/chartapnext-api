@@ -20,10 +20,10 @@ SUPPORTED_INTERVALS = ("15m", "1h", "2h", "4h")
 CANDLE_LIMIT = 150
 
 SIGNAL_LABELS = {
-    "blue_dot": "Blue Dot (Upside Reversal)",
-    "strong_green": "Strong Upside Green",
-    "purple_dot": "Purple Dot (Downside Reversal)",
-    "strong_red": "Strong Reversal Red",
+    "blue_dot": "Buy Zone",
+    "strong_green": "Strong Buy Zone",
+    "purple_dot": "Sell Zone",
+    "strong_red": "Strong Sell Zone",
 }
 
 
