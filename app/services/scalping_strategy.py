@@ -23,8 +23,9 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-BINANCE_REST   = "https://api.binance.com/api/v3/klines"
-TIMEFRAMES     = ["15m", "1h", "4h", "8h"]
+BINANCE_REST = "https://api.binance.com/api/v3/klines"
+BINANCE_FUTURES_REST = "https://fapi.binance.com/fapi/v1/klines"
+TIMEFRAMES = ["15m", "1h", "4h", "8h"]
 CANDLE_LIMIT   = 200
 MIN_CONSOL     = 10   # minimum consecutive gray candles before breakout signal
 
@@ -141,16 +142,21 @@ def _detect_signal(colors: list[dict]) -> Optional[dict]:
 
 # ─── Binance kline fetch ──────────────────────────────────────────────────────
 
-async def _fetch_klines(client: httpx.AsyncClient, symbol: str, interval: str) -> list[dict]:
+async def _fetch_klines(
+    client: httpx.AsyncClient,
+    symbol: str,
+    interval: str,
+    base_url: str = BINANCE_REST,
+) -> list[dict]:
     try:
         resp = await client.get(
-            BINANCE_REST,
+            base_url,
             params={"symbol": symbol, "interval": interval, "limit": CANDLE_LIMIT},
             timeout=10,
         )
         resp.raise_for_status()
         klines = resp.json()
-        return [{"open": k[1], "close": k[4]} for k in klines]
+        return [{"t": k[0], "open": k[1], "close": k[4]} for k in klines]
     except Exception as exc:
         logger.warning("kline fetch failed %s %s: %s", symbol, interval, exc)
         return []
@@ -158,8 +164,13 @@ async def _fetch_klines(client: httpx.AsyncClient, symbol: str, interval: str) -
 
 # ─── Per-symbol analysis ──────────────────────────────────────────────────────
 
-async def _analyze_symbol(client: httpx.AsyncClient, symbol: str) -> list[dict]:
-    tasks   = [_fetch_klines(client, symbol, tf) for tf in TIMEFRAMES]
+async def _analyze_symbol(
+    client: httpx.AsyncClient,
+    symbol: str,
+    market: str = "crypto",
+    base_url: str = BINANCE_REST,
+) -> list[dict]:
+    tasks   = [_fetch_klines(client, symbol, tf, base_url=base_url) for tf in TIMEFRAMES]
     results = await asyncio.gather(*tasks)
     hits: list[dict] = []
     for tf, candles in zip(TIMEFRAMES, results):
@@ -168,7 +179,13 @@ async def _analyze_symbol(client: httpx.AsyncClient, symbol: str) -> list[dict]:
         colors = _compute_colors(candles)
         sig    = _detect_signal(colors)
         if sig:
-            hits.append({"symbol": symbol, "timeframe": tf, **sig})
+            hits.append({
+                "market": market,
+                "symbol": symbol,
+                "timeframe": tf,
+                "candleTime": candles[-1]["t"],
+                **sig,
+            })
     return hits
 
 
@@ -187,5 +204,31 @@ async def run_scalping_scan(symbols: list[str] = SCALP_SYMBOLS) -> list[dict]:
                 all_signals.extend(hits)
 
     # BUY first, then SELL; within same type → more consolidation candles first
+    all_signals.sort(key=lambda x: (0 if x["signal"] == "BUY" else 1, -x["consolCount"]))
+    return all_signals
+
+
+async def run_multi_market_breakout_scan(
+    crypto_symbols: list[str],
+    stock_symbols: list[str],
+    commodity_symbols: list[str],
+) -> list[dict]:
+    """Scan Crypto (Spot), US Stocks (Futures), and Commodities (Futures) for consolidation breakouts."""
+    jobs: list[tuple[str, str, str]] = (
+        [(s, "crypto", BINANCE_REST) for s in crypto_symbols]
+        + [(s, "stocks", BINANCE_FUTURES_REST) for s in stock_symbols]
+        + [(s, "commodities", BINANCE_FUTURES_REST) for s in commodity_symbols]
+    )
+
+    all_signals: list[dict] = []
+    async with httpx.AsyncClient() as client:
+        for i in range(0, len(jobs), BATCH_SIZE):
+            batch = jobs[i: i + BATCH_SIZE]
+            results = await asyncio.gather(
+                *[_analyze_symbol(client, sym, market=mkt, base_url=url) for sym, mkt, url in batch]
+            )
+            for hits in results:
+                all_signals.extend(hits)
+
     all_signals.sort(key=lambda x: (0 if x["signal"] == "BUY" else 1, -x["consolCount"]))
     return all_signals

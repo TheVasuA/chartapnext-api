@@ -194,14 +194,14 @@ def _format_waterfall_grouped_messages(signals: list[dict], max_chars: int = 380
         ),
     )
 
-    lines: list[str] = [f"📊 <b>Trend Signals &amp; Pullback ({len(ordered)})</b>"]
+    lines: list[str] = [f"📊 <u><b>Trend Signals &amp; Pullback ({len(ordered)})</b></u>"]
 
     for market_key, market_title in (("crypto", "🪙 CRYPTO"), ("stocks", "🇺🇸 US STOCKS")):
         mkt_sigs = [s for s in ordered if (s.get("market") or "crypto") == market_key]
         if not mkt_sigs:
             continue
 
-        lines.append(f"\n<b>{market_title} ({len(mkt_sigs)})</b>")
+        lines.extend(["", "──────────────", f"<u><b>{market_title} ({len(mkt_sigs)})</b></u>"])
 
         # Group by timeframe in order
         tfs = sorted(
@@ -210,7 +210,7 @@ def _format_waterfall_grouped_messages(signals: list[dict], max_chars: int = 380
         )
         for tf in tfs:
             tf_sigs = [s for s in mkt_sigs if s.get("timeframe") == tf]
-            lines.append(f"⏱ <b>{tf} Timeframe</b>")
+            lines.extend(["", f"⏱ <u><b>{tf} Timeframe</b></u>"])
 
             # Group by signal type in Green -> Red order
             sig_types = sorted(
@@ -221,13 +221,13 @@ def _format_waterfall_grouped_messages(signals: list[dict], max_chars: int = 380
                 st_sigs = [s for s in tf_sigs if s.get("signalType") == st]
                 emoji = _WF_EMOJI.get(st, "📊")
                 label = _WF_SHORT_LABEL.get(st, st)
-                lines.append(f"  {emoji} <b>{label}</b>")
+                lines.extend(["", f"  {emoji} <u><b>{label}</b></u>"])
                 for s in st_sigs:
                     sym = s.get("symbol", "???")
                     price = s.get("price", 0)
                     url = f"https://chartap.com/charts/trend/{sym}"
                     lines.append(
-                        f"    • <code>{sym}</code> — Price: <code>{price}</code> | <a href=\"{url}\">View Chart</a>"
+                        f"    • <b>{sym}</b> — LTP: <code>{price}</code> | <a href=\"{url}\">View Chart</a>"
                     )
 
     # Chunk safely below Telegram's 4096 char limit
@@ -261,6 +261,101 @@ async def broadcast_waterfall_alerts(
         return 0
 
     messages = _format_waterfall_grouped_messages(signals)
+    total = 0
+    for msg in messages:
+        for cid in targets:
+            if await send_telegram_message(cid, msg, parse_mode="HTML"):
+                total += 1
+    return total
+
+
+_BO_MARKET_ORDER = {"crypto": 0, "stocks": 1, "commodities": 2}
+_BO_TF_ORDER = {"15m": 0, "1h": 1, "4h": 2, "8h": 3}
+
+
+def _format_breakout_report_messages(signals: list[dict], max_chars: int = 3800) -> list[str]:
+    """Group consolidation breakout signals by Market (Crypto / US Stocks / Commodities) -> Timeframe -> BUY/SELL."""
+    ordered = sorted(
+        signals,
+        key=lambda s: (
+            _BO_MARKET_ORDER.get(s.get("market", "crypto"), 99),
+            _BO_TF_ORDER.get(s.get("timeframe", ""), 99),
+            0 if s.get("signal") == "BUY" else 1,
+            -(s.get("consolCount") or 0),
+        ),
+    )
+
+    base_url = os.getenv("NEXT_PUBLIC_SITE_URL", "https://chartap.com").rstrip("/")
+    lines: list[str] = [f"🚀 <u><b>Consolidation Breakout Report ({len(ordered)})</b></u>"]
+
+    for market_key, market_title in (
+        ("crypto", "🪙 CRYPTO"),
+        ("stocks", "🇺🇸 US STOCKS"),
+        ("commodities", "🛢 COMMODITIES"),
+    ):
+        mkt_sigs = [s for s in ordered if (s.get("market") or "crypto") == market_key]
+        if not mkt_sigs:
+            continue
+
+        lines.extend(["", "──────────────", f"<u><b>{market_title} ({len(mkt_sigs)})</b></u>"])
+        tfs = sorted(
+            {s.get("timeframe", "?") for s in mkt_sigs},
+            key=lambda t: _BO_TF_ORDER.get(t, 99),
+        )
+        for tf in tfs:
+            tf_sigs = [s for s in mkt_sigs if s.get("timeframe") == tf]
+            lines.extend(["", f"⏱ <u><b>{tf} Timeframe</b></u>"])
+
+            for sig_type in ("BUY", "SELL"):
+                st_sigs = [s for s in tf_sigs if s.get("signal") == sig_type]
+                if not st_sigs:
+                    continue
+                emoji = "🟢" if sig_type == "BUY" else "🔴"
+                label = "BUY Zone" if sig_type == "BUY" else "SELL Zone"
+                lines.extend(["", f"  {emoji} <u><b>{label}</b></u>"])
+                for s in st_sigs:
+                    sym = s.get("symbol", "???")
+                    close = s.get("close", 0)
+                    consol = s.get("consolCount", 0)
+                    chart_path = (
+                        f"/charts/breakout/{sym}"
+                        if market_key == "crypto"
+                        else f"/stocks/breakout/{sym}"
+                    )
+                    lines.append(
+                        f"    • <b>{sym}</b> — LTP: <code>{close}</code> | Consol: <code>{consol}</code> | <a href=\"{base_url}{chart_path}\">View Chart</a>"
+                    )
+
+    messages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in lines:
+        add_len = len(line) + 1
+        if current and current_len + add_len > max_chars:
+            messages.append("\n".join(current))
+            current = [line]
+            current_len = add_len
+        else:
+            current.append(line)
+            current_len += add_len
+    if current:
+        messages.append("\n".join(current))
+    return messages
+
+
+async def broadcast_breakout_report(
+    signals: list[dict],
+    chat_ids: Optional[list[str]] = None,
+) -> int:
+    """Broadcast consolidation breakout signals grouped by Market, Timeframe, and BUY/SELL."""
+    if not signals:
+        return 0
+
+    targets = _resolve_chat_ids(chat_ids)
+    if not targets:
+        return 0
+
+    messages = _format_breakout_report_messages(signals)
     total = 0
     for msg in messages:
         for cid in targets:

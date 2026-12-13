@@ -90,6 +90,11 @@ celery_app.conf.update(
             "task":     "app.tasks.signal_tasks.refresh_waterfall_trend_signals",
             "schedule": 300.0,
         },
+        # Consolidation Breakout Report (Crypto + US Stocks + Commodities) every 6 min + Telegram.
+        "refresh-breakout-report-every-6-minutes": {
+            "task":     "app.tasks.signal_tasks.refresh_breakout_report_signals",
+            "schedule": 360.0,
+        },
     },
 )
 
@@ -623,4 +628,73 @@ def refresh_waterfall_trend_signals(self):
         _run(_scan_and_notify())
     except Exception as exc:
         logger.error("refresh_waterfall_trend_signals failed: %s", exc)
+        raise self.retry(exc=exc, countdown=20)
+
+
+@celery_app.task(
+    name="app.tasks.signal_tasks.refresh_breakout_report_signals",
+    bind=True,
+    max_retries=3,
+)
+def refresh_breakout_report_signals(self):
+    """Scan Crypto, US Stocks, and Commodities every 6 minutes for consolidation
+    BUY/SELL breakouts, cache in Redis, and broadcast grouped Telegram report."""
+    import os
+    import time
+    from app.redis_client import get_redis
+    from app.services.scalping_strategy import run_multi_market_breakout_scan
+    from app.services.telegram_service import broadcast_breakout_report
+    from app.utils.stock_symbols import COMMODITY_SYMBOLS, STOCK_SYMBOLS
+    from app.utils.symbols import SYMBOLS
+
+    async def _scan_and_notify():
+        redis = await get_redis()
+        all_sigs = await run_multi_market_breakout_scan(
+            crypto_symbols=SYMBOLS,
+            stock_symbols=STOCK_SYMBOLS,
+            commodity_symbols=COMMODITY_SYMBOLS,
+        )
+        now_ms = int(time.time() * 1000)
+
+        await redis.set(
+            "breakout:report:all",
+            json.dumps({
+                "signals": all_sigs,
+                "scannedCount": len(SYMBOLS) + len(STOCK_SYMBOLS) + len(COMMODITY_SYMBOLS),
+                "timestamp": now_ms,
+            }),
+            ex=600,
+        )
+
+        new_alerts: list[dict] = []
+        for sig in all_sigs:
+            dedup_key = (
+                f"breakout:alerted:{sig['market']}:{sig['symbol']}:"
+                f"{sig['timeframe']}:{sig['signal']}:{sig['candleTime']}"
+            )
+            is_new = await redis.set(dedup_key, "1", ex=86400, nx=True)
+            if is_new:
+                new_alerts.append(sig)
+
+        if new_alerts:
+            subs = await redis.hkeys("consolidation:telegram_subscribers")
+            env_raw = os.getenv("TELEGRAM_CHAT_IDS") or os.getenv("TELEGRAM_CHAT_ID", "")
+            env_ids = [c.strip() for c in env_raw.split(",") if c.strip()]
+            chat_ids = list(dict.fromkeys([*env_ids, *subs]))
+            if chat_ids:
+                sent = await broadcast_breakout_report(new_alerts, chat_ids)
+                logger.info(
+                    "breakout_report: %d new alerts -> Telegram (%d chats, %d sent)",
+                    len(new_alerts), len(chat_ids), sent,
+                )
+
+        logger.info(
+            "refresh_breakout_report_signals: total=%d, new_alerts=%d",
+            len(all_sigs), len(new_alerts),
+        )
+
+    try:
+        _run(_scan_and_notify())
+    except Exception as exc:
+        logger.error("refresh_breakout_report_signals failed: %s", exc)
         raise self.retry(exc=exc, countdown=20)

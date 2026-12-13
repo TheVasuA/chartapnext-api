@@ -29,3 +29,9 @@ STOCK_SYMBOLS: list[str] = [
     # ETFs & Indices
     "SPYUSDT", "QQQUSDT", "IWMUSDT", "TQQQUSDT", "SQQQUSDT", "SMHUSDT",
 ]
+
+# Commodities (Binance Futures TradFi Perpetuals, matching chartapnext/src/app/stocks/symbols.js)
+COMMODITY_SYMBOLS: list[str] = [
+    "XAUUSDT", "XAGUSDT", "XPTUSDT", "XPDUSDT",
+    "COPPERUSDT", "CLUSDT", "BZUSDT", "NATGASUSDT",
+]
