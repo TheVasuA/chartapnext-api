@@ -11,6 +11,7 @@ import json
 import logging
 
 from celery import Celery
+from celery.schedules import crontab
 
 from app.config import settings
 
@@ -85,15 +86,15 @@ celery_app.conf.update(
             "task":     "app.tasks.signal_tasks.refresh_all_stocks_touch_profile",
             "schedule": 300.0,
         },
-        # Waterfall Trend Scanner (Crypto + US Stocks across 15m/1h/2h/4h) every 5 min + Telegram.
+        # Waterfall Trend Scanner (Crypto + US Stocks across 15m/1h/2h/4h) at :00,:05,:10,...
         "refresh-waterfall-trend-every-5-minutes": {
             "task":     "app.tasks.signal_tasks.refresh_waterfall_trend_signals",
-            "schedule": 300.0,
+            "schedule": crontab(minute="*/5"),
         },
-        # Consolidation Breakout Report (Crypto + US Stocks + Commodities) every 6 min + Telegram.
-        "refresh-breakout-report-every-6-minutes": {
+        # Consolidation Breakout Report (Crypto + US Stocks + Commodities) at :02,:07,:12,... (2-3 min gap from Trend)
+        "refresh-breakout-report-every-5-minutes": {
             "task":     "app.tasks.signal_tasks.refresh_breakout_report_signals",
-            "schedule": 360.0,
+            "schedule": crontab(minute="2-59/5"),
         },
     },
 )
