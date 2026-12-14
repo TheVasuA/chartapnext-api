@@ -23,7 +23,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-BINANCE_REST = "https://api.binance.com/api/v3/klines"
+BINANCE_REST = "https://data-api.binance.vision/api/v3/klines"
 BINANCE_FUTURES_REST = "https://fapi.binance.com/fapi/v1/klines"
 TIMEFRAMES = ["15m", "1h", "4h", "8h"]
 CANDLE_LIMIT   = 200
@@ -148,18 +148,32 @@ async def _fetch_klines(
     interval: str,
     base_url: str = BINANCE_REST,
 ) -> list[dict]:
-    try:
-        resp = await client.get(
-            base_url,
-            params={"symbol": symbol, "interval": interval, "limit": CANDLE_LIMIT},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        klines = resp.json()
-        return [{"t": k[0], "open": k[1], "close": k[4]} for k in klines]
-    except Exception as exc:
-        logger.warning("kline fetch failed %s %s: %s", symbol, interval, exc)
-        return []
+    url = base_url
+    for attempt in range(2):
+        try:
+            resp = await client.get(
+                url,
+                params={"symbol": symbol, "interval": interval, "limit": CANDLE_LIMIT},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=10,
+            )
+            if resp.status_code == 400 and url == BINANCE_REST:
+                # Symbol is Futures-only (e.g. 1000SHIBUSDT); fall back to Futures klines
+                url = BINANCE_FUTURES_REST
+                continue
+            if resp.status_code in (418, 429) and attempt == 0:
+                await asyncio.sleep(1.5)
+                continue
+            resp.raise_for_status()
+            klines = resp.json()
+            return [{"t": k[0], "open": k[1], "close": k[4]} for k in klines]
+        except Exception as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            logger.warning("kline fetch failed %s %s: %s", symbol, interval, exc)
+            return []
+    return []
 
 
 # ─── Per-symbol analysis ──────────────────────────────────────────────────────
@@ -229,6 +243,7 @@ async def run_multi_market_breakout_scan(
             )
             for hits in results:
                 all_signals.extend(hits)
+            await asyncio.sleep(0.08)
 
     all_signals.sort(key=lambda x: (0 if x["signal"] == "BUY" else 1, -x["consolCount"]))
     return all_signals

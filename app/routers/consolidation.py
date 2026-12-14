@@ -24,8 +24,8 @@ from app.services.scalping_strategy import (
     run_scalping_scan,
     run_multi_market_breakout_scan,
 )
-from app.utils.stock_symbols import COMMODITY_SYMBOLS, STOCK_SYMBOLS
-from app.utils.symbols import SYMBOLS
+from app.utils.stock_symbols import ALL_STOCK_SYMBOLS, COMMODITY_SYMBOLS
+from app.utils.symbols import ALL_CRYPTO_SYMBOLS
 from app.services.telegram_service import send_telegram_message
 
 router = APIRouter()
@@ -104,8 +104,8 @@ async def get_consolidation_report():
     logger.info("breakout:report:all cache cold — running on-demand multi-market scan")
     try:
         signals = await run_multi_market_breakout_scan(
-            crypto_symbols=SYMBOLS,
-            stock_symbols=STOCK_SYMBOLS,
+            crypto_symbols=ALL_CRYPTO_SYMBOLS,
+            stock_symbols=ALL_STOCK_SYMBOLS,
             commodity_symbols=COMMODITY_SYMBOLS,
         )
     except Exception as exc:
@@ -114,7 +114,7 @@ async def get_consolidation_report():
 
     payload = {
         "signals": signals,
-        "scannedCount": len(SYMBOLS) + len(STOCK_SYMBOLS) + len(COMMODITY_SYMBOLS),
+        "scannedCount": len(ALL_CRYPTO_SYMBOLS) + len(ALL_STOCK_SYMBOLS) + len(COMMODITY_SYMBOLS),
         "timestamp": int(time.time() * 1000),
         "source": "on-demand",
     }

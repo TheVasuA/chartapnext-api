@@ -645,14 +645,14 @@ def refresh_breakout_report_signals(self):
     from app.redis_client import get_redis
     from app.services.scalping_strategy import run_multi_market_breakout_scan
     from app.services.telegram_service import broadcast_breakout_report
-    from app.utils.stock_symbols import COMMODITY_SYMBOLS, STOCK_SYMBOLS
-    from app.utils.symbols import SYMBOLS
+    from app.utils.stock_symbols import ALL_STOCK_SYMBOLS, COMMODITY_SYMBOLS
+    from app.utils.symbols import ALL_CRYPTO_SYMBOLS
 
     async def _scan_and_notify():
         redis = await get_redis()
         all_sigs = await run_multi_market_breakout_scan(
-            crypto_symbols=SYMBOLS,
-            stock_symbols=STOCK_SYMBOLS,
+            crypto_symbols=ALL_CRYPTO_SYMBOLS,
+            stock_symbols=ALL_STOCK_SYMBOLS,
             commodity_symbols=COMMODITY_SYMBOLS,
         )
         now_ms = int(time.time() * 1000)
@@ -661,7 +661,7 @@ def refresh_breakout_report_signals(self):
             "breakout:report:all",
             json.dumps({
                 "signals": all_sigs,
-                "scannedCount": len(SYMBOLS) + len(STOCK_SYMBOLS) + len(COMMODITY_SYMBOLS),
+                "scannedCount": len(ALL_CRYPTO_SYMBOLS) + len(ALL_STOCK_SYMBOLS) + len(COMMODITY_SYMBOLS),
                 "timestamp": now_ms,
             }),
             ex=600,
