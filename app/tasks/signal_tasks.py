@@ -595,6 +595,12 @@ def refresh_waterfall_trend_signals(self):
         )
         await pipe.execute()
 
+        # Persist newly formed signals for the website's signal pages (never raises).
+        from app.services.signal_history import record_waterfall_signals
+        recorded = await record_waterfall_signals(all_sigs)
+        if recorded:
+            logger.info("waterfall: %d new signals recorded to history", recorded)
+
         # Deduplicate & send Telegram alerts for newly formed / just-closed signals (barsAgo <= 1)
         new_alerts: list[dict] = []
         for sig in all_sigs:
@@ -666,6 +672,12 @@ def refresh_breakout_report_signals(self):
             }),
             ex=600,
         )
+
+        # Persist breakout signals for the website's signal pages (never raises).
+        from app.services.signal_history import record_breakout_signals
+        recorded = await record_breakout_signals(all_sigs)
+        if recorded:
+            logger.info("breakout_report: %d new signals recorded to history", recorded)
 
         new_alerts: list[dict] = []
         for sig in all_sigs:
